@@ -32,6 +32,8 @@ public final class DownloadForegroundService extends Service {
     private static final String EXTRA_TIMEOUT_MILLIS = "timeout_millis";
     private static final String EXTRA_CLEANUP = "cleanup";
     private static final String EXTRA_MAX_FAILURES = "max_failures";
+    private static final String EXTRA_RETRIES = "retries";
+    private static final String EXTRA_RETRY_BACKOFF_MILLIS = "retry_backoff_millis";
 
     private static final int NOTIFICATION_ID = 1001;
     private static final String CHANNEL_ID = "downloads";
@@ -76,6 +78,8 @@ public final class DownloadForegroundService extends Service {
         intent.putExtra(EXTRA_TIMEOUT_MILLIS, options.timeoutMillis);
         intent.putExtra(EXTRA_CLEANUP, options.cleanup);
         intent.putExtra(EXTRA_MAX_FAILURES, options.maxFailures);
+        intent.putExtra(EXTRA_RETRIES, options.retries);
+        intent.putExtra(EXTRA_RETRY_BACKOFF_MILLIS, options.retryBackoffMillis);
         return intent;
     }
 
@@ -167,7 +171,9 @@ public final class DownloadForegroundService extends Service {
                 intent.getIntExtra(EXTRA_CHUNK_SIZE, DownloadOptions.DEFAULT_CHUNK_SIZE),
                 intent.getIntExtra(EXTRA_TIMEOUT_MILLIS, 30_000),
                 intent.getBooleanExtra(EXTRA_CLEANUP, false),
-                intent.getIntExtra(EXTRA_MAX_FAILURES, 0));
+                intent.getIntExtra(EXTRA_MAX_FAILURES, 0),
+                intent.getIntExtra(EXTRA_RETRIES, 0),
+                intent.getIntExtra(EXTRA_RETRY_BACKOFF_MILLIS, 500));
 
         FastDownloader downloader = new FastDownloader(options);
         synchronized (STATUS_LOCK) {
@@ -303,11 +309,12 @@ public final class DownloadForegroundService extends Service {
         String title = "auto-fast-dl " + notificationState;
         String text = String.format(
                 Locale.US,
-                "workers=%d/%d files=%d failed=%d avg=%.2f Mbps now=%.2f Mbps",
+                "workers=%d/%d files=%d failed=%d retries=%d avg=%.2f Mbps now=%.2f Mbps",
                 activeWorkerCount,
                 requestedConcurrency,
                 stats.totalFiles(),
                 stats.failedDownloads(),
+                stats.retries(),
                 stats.mbps(),
                 currentMbps);
 

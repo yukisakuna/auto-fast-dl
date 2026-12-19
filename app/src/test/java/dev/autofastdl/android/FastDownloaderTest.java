@@ -13,9 +13,11 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -124,6 +126,47 @@ public final class FastDownloaderTest {
     }
 
     @Test
+    public void retriesTransientFailures() throws Exception {
+        try (LocalServer server = LocalServer.flaky(2)) {
+            DownloadOptions options = new DownloadOptions(
+                    1, 1, SinkMode.NULL, temporaryFolder.newFolder(), 8192, 5000, false, 0, 3, 1);
+            FastDownloader downloader = new FastDownloader(options);
+
+            DownloadResult result = downloader.run(server.url());
+
+            assertEquals(1, result.stats.totalFiles());
+            assertEquals(0, result.stats.failedDownloads());
+            assertEquals(2, result.stats.retries());
+            assertEquals(PAYLOAD.length, result.stats.totalBytes());
+            assertEquals(3, server.requests());
+        }
+    }
+
+    @Test
+    public void truncatedResponseIsRejectedAndCleanedUp() throws Exception {
+        File outputDir = temporaryFolder.newFolder();
+        try (LocalServer server = LocalServer.truncated()) {
+            DownloadOptions options = new DownloadOptions(
+                    1, 1, SinkMode.DISK, outputDir, 8192, 5000, false, 0);
+            FastDownloader downloader = new FastDownloader(options);
+
+            DownloadResult result = downloader.run(server.url());
+
+            assertEquals(0, result.stats.totalFiles());
+            assertEquals(1, result.stats.failedDownloads());
+            assertFalse(result.stats.lastError().isEmpty());
+            assertEquals(0, outputDir.list().length);
+        }
+    }
+
+    @Test
+    public void effectiveChunkSizeRespectsMemoryBudget() {
+        assertEquals(1024 * 1024, DownloadOptions.effectiveChunkSize(1024 * 1024, 64));
+        assertEquals(32 * 1024, DownloadOptions.effectiveChunkSize(1024 * 1024, 2048));
+        assertEquals(8192, DownloadOptions.effectiveChunkSize(8192, 2048));
+    }
+
+    @Test
     public void invalidUrlIsRejected() throws Exception {
         FastDownloader downloader = new FastDownloader(options(1, 1, SinkMode.NULL, temporaryFolder.newFolder()));
 
@@ -191,13 +234,22 @@ public final class FastDownloaderTest {
     private static final class LocalServer implements AutoCloseable {
         private final int status;
         private final byte[] body;
+        private final int declaredLength;
+        private int remainingFailures;
         private final ServerSocket serverSocket;
         private final ExecutorService executor = Executors.newCachedThreadPool();
         private final AtomicBoolean running = new AtomicBoolean(true);
+        private final AtomicInteger requests = new AtomicInteger();
 
         private LocalServer(int status, byte[] body) throws IOException {
+            this(status, body, 0, body.length);
+        }
+
+        private LocalServer(int status, byte[] body, int failuresBeforeSuccess, int declaredLength) throws IOException {
             this.status = status;
             this.body = body;
+            this.declaredLength = declaredLength;
+            this.remainingFailures = failuresBeforeSuccess;
             this.serverSocket = new ServerSocket(0);
             executor.execute(this::acceptLoop);
         }
@@ -212,6 +264,18 @@ public final class FastDownloaderTest {
 
         static LocalServer error() throws IOException {
             return new LocalServer(500, new byte[0]);
+        }
+
+        static LocalServer flaky(int failuresBeforeSuccess) throws IOException {
+            return new LocalServer(200, PAYLOAD, failuresBeforeSuccess, PAYLOAD.length);
+        }
+
+        static LocalServer truncated() throws IOException {
+            return new LocalServer(200, Arrays.copyOf(PAYLOAD, PAYLOAD.length / 2), 0, PAYLOAD.length);
+        }
+
+        int requests() {
+            return requests.get();
         }
 
         String url() {
@@ -248,15 +312,29 @@ public final class FastDownloaderTest {
                 while ((line = reader.readLine()) != null && !line.isEmpty()) {
                     // Consume request headers.
                 }
+                int responseStatus = status;
+                byte[] responseBody = body;
+                int responseLength = declaredLength;
+                if (remainingFailures > 0) {
+                    synchronized (this) {
+                        if (remainingFailures > 0) {
+                            remainingFailures--;
+                            responseStatus = 500;
+                            responseBody = new byte[0];
+                            responseLength = 0;
+                        }
+                    }
+                }
+                requests.incrementAndGet();
                 OutputStream output = socket.getOutputStream();
-                String reason = status == 200 ? "OK" : "Internal Server Error";
-                String headers = "HTTP/1.1 " + status + " " + reason + "\r\n"
+                String reason = responseStatus == 200 ? "OK" : "Internal Server Error";
+                String headers = "HTTP/1.1 " + responseStatus + " " + reason + "\r\n"
                         + "Content-Type: application/octet-stream\r\n"
-                        + "Content-Length: " + body.length + "\r\n"
+                        + "Content-Length: " + responseLength + "\r\n"
                         + "Connection: close\r\n"
                         + "\r\n";
                 output.write(headers.getBytes(StandardCharsets.US_ASCII));
-                output.write(body);
+                output.write(responseBody);
                 output.flush();
             } catch (IOException ignored) {
             }

@@ -30,6 +30,7 @@ if (Test-Path $Dist) {
     New-Item -ItemType Directory -Path $Dist | Out-Null
 }
 
+Invoke-Native "go" "vet" "./..."
 Invoke-Native "go" "test" "./..."
 Invoke-Native "go" "test" "-ldflags=-X main.BuildProfile=performance" "./..."
 

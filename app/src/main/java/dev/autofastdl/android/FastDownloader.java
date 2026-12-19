@@ -15,11 +15,13 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class FastDownloader {
     public static final String VERSION = BuildConfig.PERFORMANCE_BUILD ? "0.1.0-performance" : "0.1.0";
+    private static final long MAX_RETRY_BACKOFF_MILLIS = 30_000L;
 
     private final DownloadOptions options;
     private final DownloadStats stats = new DownloadStats();
@@ -140,6 +142,7 @@ public final class FastDownloader {
         @Override
         public void run() {
             try {
+                int bufferSize = options.effectiveChunkSize();
                 byte[] buffer = null;
                 while (!stop.get() && !Thread.currentThread().isInterrupted()) {
                     long jobId = nextJob.incrementAndGet();
@@ -147,10 +150,10 @@ public final class FastDownloader {
                         return;
                     }
                     if (buffer == null) {
-                        buffer = new byte[options.chunkSize];
+                        buffer = new byte[bufferSize];
                     }
                     try {
-                        downloadOne(url, jobId, buffer);
+                        downloadWithRetry(url, jobId, buffer);
                     } catch (InterruptedIOException error) {
                         if (interrupted.get() || stop.get()) {
                             return;
@@ -173,57 +176,160 @@ public final class FastDownloader {
         }
     }
 
+    private void downloadWithRetry(URL url, long jobId, byte[] buffer) throws IOException {
+        long attempts = (long) options.retries + 1L;
+        IOException lastError = null;
+        for (long attempt = 0; attempt < attempts; attempt++) {
+            if (attempt > 0) {
+                sleepBeforeRetry(attempt);
+                stats.recordRetry();
+            }
+            try {
+                downloadOne(url, jobId, buffer);
+                return;
+            } catch (IOException error) {
+                if (interrupted.get() || stop.get() || Thread.currentThread().isInterrupted()) {
+                    throw error;
+                }
+                if (error instanceof DiskException || attempt == attempts - 1 || !isRetryable(error)) {
+                    throw error;
+                }
+                lastError = error;
+            }
+        }
+        if (lastError != null) {
+            throw lastError;
+        }
+    }
+
+    private static boolean isRetryable(IOException error) {
+        if (error instanceof HttpStatusException) {
+            return ((HttpStatusException) error).retryable();
+        }
+        return !(error instanceof DiskException);
+    }
+
+    private void sleepBeforeRetry(long attempt) throws InterruptedIOException {
+        if (interrupted.get() || stop.get() || Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("download interrupted");
+        }
+        long base = Math.max(0, options.retryBackoffMillis);
+        long delay;
+        if (base > MAX_RETRY_BACKOFF_MILLIS) {
+            delay = MAX_RETRY_BACKOFF_MILLIS;
+        } else {
+            long shift = Math.min(attempt - 1, 10);
+            delay = base << shift;
+            if (delay > MAX_RETRY_BACKOFF_MILLIS || delay < 0) {
+                delay = MAX_RETRY_BACKOFF_MILLIS;
+            }
+        }
+        if (delay > 0) {
+            long half = delay / 2;
+            long jittered = half + ThreadLocalRandom.current().nextLong(delay - half + 1);
+            try {
+                Thread.sleep(jittered);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("retry interrupted");
+            }
+        }
+        if (interrupted.get() || stop.get() || Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("download interrupted");
+        }
+    }
+
     private void downloadOne(URL url, long jobId, byte[] buffer) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         activeConnections.add(connection);
         File tempFile = null;
+        boolean completed = false;
         try {
             connection.setConnectTimeout(options.timeoutMillis);
             connection.setReadTimeout(options.timeoutMillis);
             connection.setRequestMethod("GET");
             connection.setInstanceFollowRedirects(true);
+            connection.setUseCaches(false);
             connection.setRequestProperty("Accept-Encoding", "identity");
             connection.setRequestProperty("User-Agent", "auto-fast-dl-android/" + VERSION);
 
             int status = connection.getResponseCode();
             if (status < HttpURLConnection.HTTP_OK || status >= HttpURLConnection.HTTP_MULT_CHOICE) {
                 drain(connection.getErrorStream(), buffer);
-                throw new IOException("GET " + url + " returned HTTP " + status);
+                throw new HttpStatusException(url, status);
             }
+            long expectedLength = contentLength(connection);
 
             InputStream input = connection.getInputStream();
             if (options.sinkMode == SinkMode.DISK) {
                 File outputFile = new File(options.outputDir, outputFileName(url, jobId));
                 tempFile = new File(outputFile.getAbsolutePath() + ".part");
-                streamToDisk(input, tempFile, buffer);
+                long received = streamToDisk(input, tempFile, buffer);
+                verifyLength(url, expectedLength, received);
                 if (!tempFile.renameTo(outputFile)) {
-                    throw new IOException("failed to move " + tempFile.getAbsolutePath() + " to " + outputFile.getAbsolutePath());
+                    throw new DiskException("failed to move " + tempFile.getAbsolutePath() + " to " + outputFile.getAbsolutePath());
                 }
+                tempFile = null;
                 createdFiles.add(outputFile);
             } else {
-                streamToNull(input, buffer);
+                long received = streamToNull(input, buffer);
+                verifyLength(url, expectedLength, received);
             }
             stats.addFile();
+            completed = true;
         } finally {
             activeConnections.remove(connection);
-            connection.disconnect();
+            if (!completed) {
+                connection.disconnect();
+            }
             if (tempFile != null && tempFile.exists() && !tempFile.delete()) {
                 tempFile.deleteOnExit();
             }
         }
     }
 
-    private void streamToDisk(InputStream input, File tempFile, byte[] buffer) throws IOException {
+    private static long contentLength(HttpURLConnection connection) {
+        String value = connection.getHeaderField("Content-Length");
+        if (value == null) {
+            return -1L;
+        }
+        try {
+            long parsed = Long.parseLong(value.trim());
+            return parsed >= 0 ? parsed : -1L;
+        } catch (NumberFormatException error) {
+            return -1L;
+        }
+    }
+
+    private static void verifyLength(URL url, long expectedLength, long received) throws IOException {
+        if (expectedLength >= 0 && received != expectedLength) {
+            throw new IOException("GET " + url + " truncated: got " + received + " of " + expectedLength + " bytes");
+        }
+    }
+
+    private long streamToDisk(InputStream input, File tempFile, byte[] buffer) throws IOException {
         long pendingBytes = 0;
+        long totalBytes = 0;
         long flushBytes = statFlushBytes(buffer.length);
-        try (InputStream body = input; FileOutputStream output = new FileOutputStream(tempFile)) {
+        FileOutputStream output;
+        try {
+            output = new FileOutputStream(tempFile);
+        } catch (IOException error) {
+            throw new DiskException("failed to create " + tempFile.getAbsolutePath(), error);
+        }
+        try (InputStream body = input; FileOutputStream out = output) {
             int read;
             while ((read = body.read(buffer)) != -1) {
                 if (Thread.currentThread().isInterrupted() || stop.get()) {
                     throw new InterruptedIOException("download interrupted");
                 }
-                output.write(buffer, 0, read);
+                try {
+                    out.write(buffer, 0, read);
+                } catch (IOException error) {
+                    throw new DiskException("failed to write " + tempFile.getAbsolutePath(), error);
+                }
                 pendingBytes += read;
+                totalBytes += read;
                 if (pendingBytes >= flushBytes) {
                     stats.addBytes(pendingBytes);
                     pendingBytes = 0;
@@ -235,10 +341,12 @@ public final class FastDownloader {
             stats.addBytes(pendingBytes);
             throw error;
         }
+        return totalBytes;
     }
 
-    private void streamToNull(InputStream input, byte[] buffer) throws IOException {
+    private long streamToNull(InputStream input, byte[] buffer) throws IOException {
         long pendingBytes = 0;
+        long totalBytes = 0;
         long flushBytes = statFlushBytes(buffer.length);
         try (InputStream body = input) {
             int read;
@@ -247,6 +355,7 @@ public final class FastDownloader {
                     throw new InterruptedIOException("download interrupted");
                 }
                 pendingBytes += read;
+                totalBytes += read;
                 if (pendingBytes >= flushBytes) {
                     stats.addBytes(pendingBytes);
                     pendingBytes = 0;
@@ -258,6 +367,7 @@ public final class FastDownloader {
             stats.addBytes(pendingBytes);
             throw error;
         }
+        return totalBytes;
     }
 
     private static long statFlushBytes(int bufferLength) {
@@ -328,6 +438,32 @@ public final class FastDownloader {
 
     private static String newRunId() {
         return Long.toHexString(System.currentTimeMillis()) + Long.toHexString(System.nanoTime());
+    }
+
+    private static final class HttpStatusException extends IOException {
+        private final int status;
+
+        HttpStatusException(URL url, int status) {
+            super("GET " + url + " returned HTTP " + status);
+            this.status = status;
+        }
+
+        boolean retryable() {
+            return status == HttpURLConnection.HTTP_CLIENT_TIMEOUT
+                    || status == 425
+                    || status == 429
+                    || status >= 500;
+        }
+    }
+
+    private static final class DiskException extends IOException {
+        DiskException(String message) {
+            super(message);
+        }
+
+        DiskException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     private static final class DownloadThreadFactory implements ThreadFactory {

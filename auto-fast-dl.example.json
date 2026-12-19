@@ -1,0 +1,21 @@
+{
+  "url": "https://example.com/file.bin",
+  "concurrency": 64,
+  "repeat": 1,
+  "sink": "null",
+  "outputDir": "downloads",
+  "chunkSize": 65536,
+  "timeoutSeconds": 30,
+  "cleanup": false,
+  "maxFailures": 0,
+  "noProgress": false,
+  "endless": false,
+  "retries": 3,
+  "retryBackoffMs": 500,
+  "rateLimitMbps": 0,
+  "headers": [],
+  "proxy": "",
+  "insecure": false,
+  "json": false,
+  "report": ""
+}

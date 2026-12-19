@@ -35,6 +35,8 @@ public final class MainActivity extends Activity {
     private EditText chunkSizeInput;
     private EditText timeoutInput;
     private EditText maxFailuresInput;
+    private EditText retriesInput;
+    private EditText retryBackoffInput;
     private Spinner sinkInput;
     private CheckBox endlessInput;
     private CheckBox cleanupInput;
@@ -130,12 +132,16 @@ public final class MainActivity extends Activity {
         chunkSizeInput = numberField("Chunk size", String.valueOf(DownloadOptions.DEFAULT_CHUNK_SIZE));
         timeoutInput = numberField("Timeout seconds", "30");
         maxFailuresInput = numberField("Max failures", "0");
+        retriesInput = numberField("Retries", "3");
+        retryBackoffInput = numberField("Retry backoff ms", "500");
         root.addView(concurrencyInput);
         root.addView(repeatInput);
         root.addView(outputDirInput);
         root.addView(chunkSizeInput);
         root.addView(timeoutInput);
         root.addView(maxFailuresInput);
+        root.addView(retriesInput);
+        root.addView(retryBackoffInput);
 
         endlessInput = new CheckBox(this);
         endlessInput.setText("Endless mode");
@@ -195,7 +201,9 @@ public final class MainActivity extends Activity {
                     parseInt(chunkSizeInput, "chunk size"),
                     parseInt(timeoutInput, "timeout seconds") * 1000,
                     cleanupInput.isChecked(),
-                    parseInt(maxFailuresInput, "max failures"));
+                    parseInt(maxFailuresInput, "max failures"),
+                    parseInt(retriesInput, "retries"),
+                    parseInt(retryBackoffInput, "retry backoff ms"));
             setRunning(true);
             errorView.setText("");
             startForegroundDownload(rawUrl, options);
@@ -230,12 +238,13 @@ public final class MainActivity extends Activity {
 
         statusView.setText(String.format(
                 Locale.US,
-                "%s\nworkers=%d/%d files=%d failed=%d bytes=%d\ntotal=%.3f GB elapsed=%.2fs\nnow=%.2f Mbps avg=%.2f Mbps %.2f MiB/s\n1h@now=%.2f GB est_1h=%.2f GB files/s=%.2f",
+                "%s\nworkers=%d/%d files=%d failed=%d retries=%d bytes=%d\ntotal=%.3f GB elapsed=%.2fs\nnow=%.2f Mbps avg=%.2f Mbps %.2f MiB/s\n1h@now=%.2f GB est_1h=%.2f GB files/s=%.2f",
                 status.state,
                 status.activeWorkerCount,
                 status.requestedConcurrency,
                 stats.totalFiles(),
                 stats.failedDownloads(),
+                stats.retries(),
                 stats.totalBytes(),
                 stats.gb(),
                 stats.elapsedSeconds(),

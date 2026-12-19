@@ -7,6 +7,8 @@ public final class DownloadOptions {
     public static final int MAX_CONCURRENCY = BuildConfig.MAX_CONCURRENCY;
     public static final int MAX_ACTIVE_WORKERS = BuildConfig.MAX_ACTIVE_WORKERS;
     public static final int DEFAULT_CHUNK_SIZE = BuildConfig.DEFAULT_CHUNK_SIZE;
+    static final long WORKER_BUFFER_BUDGET_BYTES = 64L * 1024L * 1024L;
+    static final int MIN_WORKER_BUFFER_SIZE = 4096;
 
     public final int concurrency;
     public final int repeat;
@@ -16,6 +18,8 @@ public final class DownloadOptions {
     public final int timeoutMillis;
     public final boolean cleanup;
     public final int maxFailures;
+    public final int retries;
+    public final int retryBackoffMillis;
 
     public DownloadOptions(
             int concurrency,
@@ -26,6 +30,20 @@ public final class DownloadOptions {
             int timeoutMillis,
             boolean cleanup,
             int maxFailures) {
+        this(concurrency, repeat, sinkMode, outputDir, chunkSize, timeoutMillis, cleanup, maxFailures, 0, 500);
+    }
+
+    public DownloadOptions(
+            int concurrency,
+            int repeat,
+            SinkMode sinkMode,
+            File outputDir,
+            int chunkSize,
+            int timeoutMillis,
+            boolean cleanup,
+            int maxFailures,
+            int retries,
+            int retryBackoffMillis) {
         if (concurrency < 1) {
             throw new IllegalArgumentException("concurrency must be >= 1");
         }
@@ -43,6 +61,12 @@ public final class DownloadOptions {
         }
         if (maxFailures < 0) {
             throw new IllegalArgumentException("max failures must be >= 0");
+        }
+        if (retries < 0) {
+            throw new IllegalArgumentException("retries must be >= 0");
+        }
+        if (retryBackoffMillis < 0) {
+            throw new IllegalArgumentException("retry backoff must be >= 0");
         }
         if (sinkMode == null) {
             throw new IllegalArgumentException("sink must be disk or null");
@@ -62,6 +86,8 @@ public final class DownloadOptions {
         this.timeoutMillis = timeoutMillis;
         this.cleanup = cleanup;
         this.maxFailures = maxFailures;
+        this.retries = retries;
+        this.retryBackoffMillis = retryBackoffMillis;
     }
 
     public static int defaultConcurrency() {
@@ -81,6 +107,22 @@ public final class DownloadOptions {
             value = Math.min(value, repeat);
         }
         return value;
+    }
+
+    public int effectiveChunkSize() {
+        return effectiveChunkSize(chunkSize, activeWorkerCount());
+    }
+
+    static int effectiveChunkSize(int requestedChunkSize, int workerCount) {
+        int workers = Math.max(1, workerCount);
+        long perWorker = WORKER_BUFFER_BUDGET_BYTES / workers;
+        if (perWorker < MIN_WORKER_BUFFER_SIZE) {
+            perWorker = MIN_WORKER_BUFFER_SIZE;
+        }
+        if (perWorker > Integer.MAX_VALUE) {
+            perWorker = Integer.MAX_VALUE;
+        }
+        return (int) Math.min(requestedChunkSize, perWorker);
     }
 
     public static SinkMode parseSink(String value) {

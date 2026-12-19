@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class DownloadStats {
     private final AtomicLong totalFiles = new AtomicLong();
     private final AtomicLong failedDownloads = new AtomicLong();
+    private final AtomicLong retries = new AtomicLong();
     private final AtomicLong totalBytes = new AtomicLong();
     private final AtomicReference<String> lastError = new AtomicReference<>("");
     private volatile long startNanos = System.nanoTime();
@@ -14,6 +15,7 @@ public final class DownloadStats {
     public void reset() {
         totalFiles.set(0);
         failedDownloads.set(0);
+        retries.set(0);
         totalBytes.set(0);
         lastError.set("");
         startNanos = System.nanoTime();
@@ -29,6 +31,10 @@ public final class DownloadStats {
         totalFiles.incrementAndGet();
     }
 
+    public void recordRetry() {
+        retries.incrementAndGet();
+    }
+
     public void recordFailure(Throwable error) {
         failedDownloads.incrementAndGet();
         lastError.set(error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
@@ -40,6 +46,10 @@ public final class DownloadStats {
 
     public long failedDownloads() {
         return failedDownloads.get();
+    }
+
+    public long retries() {
+        return retries.get();
     }
 
     public long totalBytes() {
